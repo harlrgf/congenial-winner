@@ -27,19 +27,33 @@ input{font-size:16px;padding:13px;border-radius:10px;border:1px solid #4a5a80;ba
 #colors button.on{border-color:#fff}
 .me{width:30px;height:30px;border-radius:50%;border:3px solid #fff;display:flex;align-items:center;justify-content:center;font-weight:700;color:#000}
 .leaflet-tooltip{background:#101a2e;color:#fff;border:0;font-size:12px}
+#friends{position:fixed;inset:0;z-index:1900;background:#101a2e;padding:24px;overflow:auto;display:flex;flex-direction:column;gap:12px}
+#friends[hidden]{display:none}
+#mycode{font-size:24px;letter-spacing:3px}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.row span{flex:1}
 </style>
 </head>
 <body>
 <div id="map"></div>
 <div id="score"></div>
-<div id="bottom"><div id="status">Чекаю на GPS…</div><button id="layer" aria-label="Змінити вигляд карти">🗺️</button><button id="center">До мене</button></div>
+<div id="bottom"><div id="status">Чекаю на GPS…</div><button id="fbtn" aria-label="Друзі">👥</button><button id="layer" aria-label="Змінити вигляд карти">🗺️</button><button id="center">До мене</button></div>
 
+<div id="friends" hidden>
+  <button id="close">✕ Закрити</button>
+  <p>Твій код: <b id="mycode"></b></p>
+  <button id="copy">Скопіювати код</button>
+  <input id="fcode" maxlength="8" placeholder="Код друга">
+  <button id="add">Додати</button>
+  <p id="fmsg" role="status"></p>
+  <h3>Запити</h3><div id="reqs"></div>
+  <h3>Друзі</h3><div id="flist"></div>
+</div>
 <div id="login">
   <h1>Захоплення районів</h1>
   <p>Ходи вулицями та фарбуй шестикутники у свій колір.</p>
   <input id="nick" list="names" maxlength="12" placeholder="Нікнейм">
   <datalist id="names"><option>Я</option><option>Владік</option><option>Давід</option><option>Соня</option></datalist>
-  <input id="room" maxlength="40" placeholder="Секретний код кімнати (від 8 символів)">
   <div id="colors"></div>
   <button id="start">Почати гру</button>
   <p id="err" role="alert"></p>
@@ -48,7 +62,7 @@ input{font-size:16px;padding:13px;border-radius:10px;border:1px solid #4a5a80;ba
 <script type="module">
 import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {getAuth,signInAnonymously} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import {getDatabase,ref,set,update,onValue,onDisconnect,serverTimestamp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+import {getDatabase,ref,get,set,update,onValue,onDisconnect,serverTimestamp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
 // ===== ВСТАВ СЮДИ СВОЇ КЛЮЧІ З КОНСОЛІ FIREBASE =====
 const firebaseConfig = {
@@ -81,7 +95,6 @@ let saved = {};
 try{ saved = JSON.parse(localStorage.getItem("hexPlayer")) || {}; }catch{}
 let color = Object.values(COLORS).includes(saved.color) ? saved.color : COLORS.Синій;
 $("nick").value = saved.nick || "";
-$("room").value = saved.room || "";
 
 for(const [name,c] of Object.entries(COLORS)){
   const b = document.createElement("button");
@@ -95,45 +108,70 @@ for(const [name,c] of Object.entries(COLORS)){
   $("colors").append(b);
 }
 
-let db, base, nick, myPos, follow = true, offset = 0, offs = [];
-let cells = {}, players = {};
-const hexes = {}, markers = {};
+let db, uid, nick, myPos, lastPos, follow = true, offset = 0, code;
+let cells = {}, players = {}, friendIds = [];
+const hexes = {}, markers = {}, subs = {};
 
 $("start").onclick = async () => {
   nick = $("nick").value.trim();
-  const room = $("room").value.trim();
-  const bad = /[.#$\[\]\/]/;
-  if(!nick || bad.test(nick)) return $("err").textContent = "Введи нікнейм без символів . # $ [ ] /";
-  if(room.length<8 || bad.test(room)) return $("err").textContent = "Код кімнати: від 8 символів, без . # $ [ ] /";
-  if(firebaseConfig.apiKey==="ВСТАВ") return $("err").textContent = "Спочатку встав ключі Firebase у файл (firebaseConfig).";
+  if(!nick) return $("err").textContent = "Введи нікнейм.";
   $("start").disabled = true;
   keepAwake();
   try{
     const app = initializeApp(firebaseConfig);
-    await signInAnonymously(getAuth(app));
+    uid = (await signInAnonymously(getAuth(app))).user.uid;
     db = getDatabase(app);
+    code = (await get(ref(db,`users/${uid}/code`))).val();
+    if(!code){
+      const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      code = [...crypto.getRandomValues(new Uint8Array(8))].map(n => abc[n%32]).join("");
+      await set(ref(db,"codes/"+code),uid);
+    }
+    await update(ref(db,"users/"+uid),{nick,color,code});
   }catch(e){
     $("start").disabled = false;
     return $("err").textContent = "Не вдалося увійти: " + e.message;
   }
-  try{ localStorage.setItem("hexPlayer",JSON.stringify({nick,room,color})); }catch{}
-  base = "rooms/" + room;
+  try{ localStorage.setItem("hexPlayer",JSON.stringify({nick,color})); }catch{}
+  $("mycode").textContent = code;
   $("login").style.display = "none";
   play();
 };
 
 const fail = e => $("status").textContent = "Помилка бази: " + e.message;
+const say = t => $("fmsg").textContent = t;
+
+function watchUser(id){
+  if(subs[id]) return;
+  subs[id] = onValue(ref(db,"users/"+id), s => {
+    players[id] = s.val() || {};
+    render();
+    drawFriends();
+  }, () => {
+    delete subs[id];
+    setTimeout(() => { if(id===uid || friendIds.includes(id)) watchUser(id); },3000);
+  });
+}
 
 function play(){
-  const me = ref(db,`${base}/players/${nick}`);
+  const me = ref(db,"users/"+uid);
   onValue(ref(db,".info/serverTimeOffset"), s => offset = s.val() || 0);
   onValue(ref(db,".info/connected"), s => {
     if(!s.val()) return;
     onDisconnect(me).update({online:false,seen:serverTimestamp()});
-    update(me,{color,online:true,seen:serverTimestamp()}).catch(fail);
+    update(me,{online:true,seen:serverTimestamp()}).catch(fail);
   });
-  onValue(ref(db,base+"/cells"), s => { cells = s.val() || {}; drawCells(); drawScore(); claim(); }, fail);
-  onValue(ref(db,base+"/players"), s => { players = s.val() || {}; drawPlayers(); drawCells(); drawScore(); }, fail);
+  watchUser(uid);
+  onValue(ref(db,"friends/"+uid), s => {
+    friendIds = Object.keys(s.val() || {});
+    for(const id in players) if(id!==uid && !friendIds.includes(id)){
+      subs[id]?.(); delete subs[id]; delete players[id];
+      markers[id]?.remove(); delete markers[id];
+    }
+    friendIds.forEach(watchUser);
+    render(); drawFriends();
+  }, fail);
+  onValue(ref(db,"requests/"+uid), s => drawRequests(s.val() || {}), fail);
   setInterval(() => {
     if(!document.hidden) update(me,{online:true,seen:serverTimestamp()}).catch(fail);
     drawPlayers();
@@ -141,20 +179,68 @@ function play(){
   watch();
 }
 
+function row(box,text,...buttons){
+  const d = document.createElement("div"), t = document.createElement("span");
+  d.className = "row"; t.textContent = text; d.append(t);
+  for(const [label,fn] of buttons){
+    const b = document.createElement("button");
+    b.textContent = label; b.onclick = fn; d.append(b);
+  }
+  box.append(d);
+}
+
+function drawRequests(list){
+  const ids = Object.keys(list);
+  $("fbtn").textContent = ids.length ? `👥 ${ids.length}` : "👥";
+  $("reqs").replaceChildren();
+  for(const id of ids) row($("reqs"), String(list[id]),
+    ["Прийняти", () => update(ref(db),{[`friends/${uid}/${id}`]:true,[`friends/${id}/${uid}`]:true,[`requests/${uid}/${id}`]:null}).catch(e => say(e.message))],
+    ["✕", () => set(ref(db,`requests/${uid}/${id}`),null)]);
+}
+
+function drawFriends(){
+  $("flist").replaceChildren();
+  for(const id of friendIds){
+    const name = players[id]?.nick || "…";
+    row($("flist"), name, ["Видалити", () => {
+      if(confirm(`Видалити з друзів: ${name}?`))
+        update(ref(db),{[`friends/${uid}/${id}`]:null,[`friends/${id}/${uid}`]:null}).catch(e => say(e.message));
+    }]);
+  }
+}
+
+$("fbtn").onclick = () => $("friends").hidden = false;
+$("close").onclick = () => $("friends").hidden = true;
+$("copy").onclick = () => navigator.clipboard.writeText(code).then(() => say("Скопійовано"), () => say("Перепиши код вручну"));
+$("add").onclick = async () => {
+  const c = $("fcode").value.trim().toUpperCase();
+  if(!/^[A-Z0-9]{8}$/.test(c)) return say("Код складається з 8 символів.");
+  try{
+    const id = (await get(ref(db,"codes/"+c))).val();
+    if(!id) return say("Такого коду немає.");
+    if(id===uid) return say("Це твій власний код 🙂");
+    if(friendIds.includes(id)) return say("Ви вже друзі.");
+    await set(ref(db,`requests/${id}/${uid}`),nick);
+    say("Запит надіслано. Чекай, поки друг прийме.");
+  }catch(e){ say(e.message); }
+};
+
 function watch(){
   if(!navigator.geolocation) return $("status").textContent = "Цей браузер не підтримує GPS.";
   navigator.geolocation.watchPosition(({coords}) => {
     const acc = Math.round(coords.accuracy);
+    lastPos = [coords.latitude,coords.longitude];
     if(acc>MAX_ACCURACY){
       myPos = null;
+      drawPlayers();
       return $("status").textContent = `Слабкий GPS (±${acc} м). Вийди на відкрите місце.`;
     }
-    const first = !players[nick]?.lat;
-    myPos = [coords.latitude,coords.longitude];
+    const first = !myPos;
+    myPos = lastPos;
+    drawPlayers();
     $("status").textContent = `GPS ±${acc} м`;
     if(follow) map.setView(myPos,first ? 17 : map.getZoom());
-    update(ref(db,`${base}/players/${nick}`),
-      {lat:myPos[0],lng:myPos[1],color,online:true,seen:serverTimestamp()}).catch(fail);
+    update(ref(db,"users/"+uid),{lat:myPos[0],lng:myPos[1],online:true,seen:serverTimestamp()}).catch(fail);
     claim();
   }, e => {
     $("status").textContent = e.code===1 ? "Дозволь доступ до геолокації в налаштуваннях браузера." : "GPS недоступний, пробую ще.";
@@ -164,11 +250,19 @@ function watch(){
 function claim(){
   if(!myPos || document.hidden) return;
   const id = h3.latLngToCell(myPos[0],myPos[1],RES);
-  if(cells[id]?.o===nick) return;
-  set(ref(db,`${base}/cells/${id}`),{o:nick,t:serverTimestamp()}).catch(fail);
+  if(cells[id]?.o===uid) return;
+  set(ref(db,`users/${uid}/cells/${id}`),serverTimestamp()).catch(fail);
 }
 
-const colorOf = n => Object.values(COLORS).includes(players[n]?.color) ? players[n].color : "#888888";
+const colorOf = id => Object.values(COLORS).includes(players[id]?.color) ? players[id].color : "#888888";
+
+function render(){
+  cells = {};
+  for(const [o,p] of Object.entries(players))
+    for(const [id,t] of Object.entries(p.cells || {}))
+      if(!cells[id] || t>cells[id].t) cells[id] = {o,t};
+  drawCells(); drawPlayers(); drawScore(); claim();
+}
 
 function drawCells(){
   for(const [id,{o}] of Object.entries(cells)){
@@ -185,32 +279,35 @@ function ago(t){
 }
 
 function drawPlayers(){
-  for(const [n,p] of Object.entries(players)){
-    if(!p.lat) continue;
-    const online = p.online && Date.now()+offset-p.seen<60000;
+  for(const [id,p] of Object.entries(players)){
+    const mine = id===uid && lastPos;
+    const pos = mine ? lastPos : p.lat ? [p.lat,p.lng] : null;
+    if(!pos) continue;
+    const name = String(p.nick || "?");
+    const online = mine || p.online && Date.now()+offset-p.seen<60000;
     const dot = document.createElement("div");
     dot.className = "me";
-    dot.style.background = colorOf(n);
+    dot.style.background = colorOf(id);
     dot.style.opacity = online ? 1 : .45;
-    dot.textContent = n[0];
+    dot.textContent = name[0];
     const icon = L.divIcon({html:dot,className:"",iconSize:[30,30]});
     const label = document.createElement("span");
-    label.textContent = `${n}: ${online ? "онлайн" : ago(p.seen)}`;
-    if(!markers[n]) markers[n] = L.marker([p.lat,p.lng]).addTo(map).bindTooltip(label,{permanent:true,direction:"bottom",offset:[0,16]});
-    markers[n].setLatLng([p.lat,p.lng]).setIcon(icon).setTooltipContent(label);
+    label.textContent = `${name}: ${online ? "онлайн" : ago(p.seen)}`;
+    if(!markers[id]) markers[id] = L.marker(pos).addTo(map).bindTooltip(label,{permanent:true,direction:"bottom",offset:[0,16]});
+    markers[id].setLatLng(pos).setIcon(icon).setTooltipContent(label);
   }
 }
 
 function drawScore(){
   const count = {};
-  Object.keys(players).forEach(n => count[n] = 0);
-  Object.values(cells).forEach(({o}) => count[o] = (count[o]||0)+1);
-  $("score").replaceChildren(...Object.entries(count).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([n,k]) => {
+  Object.keys(players).forEach(id => count[id] = 0);
+  Object.values(cells).forEach(({o}) => count[o]++);
+  $("score").replaceChildren(...Object.entries(count).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([id,k]) => {
     const d = document.createElement("div"), b = document.createElement("b");
     d.className = "p";
-    d.style.borderColor = colorOf(n);
+    d.style.borderColor = colorOf(id);
     b.textContent = k;
-    d.append(b,n);
+    d.append(b,String(players[id].nick || "?"));
     return d;
   }));
 }
@@ -219,13 +316,19 @@ async function keepAwake(){
   try{ await navigator.wakeLock?.request("screen"); }catch{}
 }
 document.addEventListener("visibilitychange",() => { if(!document.hidden && db) keepAwake(); });
+map.on("dragstart",() => follow = false);
 $("layer").onclick = () => {
   layers[layer].remove();
   layer = (layer+1) % layers.length;
   layers[layer].addTo(map);
 };
-map.on("dragstart",() => follow = false);
-$("center").onclick = () => { follow = true; if(myPos) map.setView(myPos,17); };
+$("center").onclick = () => {
+  follow = true;
+  const p = players[uid];
+  const pos = lastPos || (p?.lat ? [p.lat,p.lng] : null);
+  if(pos) map.setView(pos,17);
+  else $("status").textContent = "Ще шукаю тебе по GPS…";
+};
 </script>
 </body>
 </html>

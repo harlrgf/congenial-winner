@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101a2e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Захоплення районів</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/h3-js@4.1.0/dist/h3-js.umd.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{height:100dvh;overflow:hidden;background:#101a2e;color:#eef3ff;font:16px system-ui,sans-serif}
+#map{height:100dvh;background:#101a2e}
+#score{position:fixed;z-index:1000;top:calc(env(safe-area-inset-top) + 8px);left:8px;right:8px;display:flex;gap:6px}
+.p{flex:1;min-width:0;background:#101a2eee;border-bottom:4px solid;border-radius:8px;padding:6px;text-align:center;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.p b{display:block;font-size:22px}
+#bottom{position:fixed;z-index:1000;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom) + 20px);display:flex;gap:10px;align-items:center}
+#status{flex:1;background:#101a2eee;border-radius:10px;padding:10px;font-size:13px}
+button{font:600 16px system-ui;border:0;border-radius:10px;padding:14px;background:#eef3ff;color:#101a2e}
+#login{position:fixed;inset:0;z-index:2000;background:#101a2e;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px;overflow:auto}
+input{font-size:16px;padding:13px;border-radius:10px;border:1px solid #4a5a80;background:#1a2744;color:#fff;width:100%}
+#colors{display:flex;gap:14px}
+#colors button{width:52px;height:52px;border-radius:50%;border:4px solid transparent}
+#colors button.on{border-color:#fff}
+.me{width:30px;height:30px;border-radius:50%;border:3px solid #fff;display:flex;align-items:center;justify-content:center;font-weight:700;color:#000}
+.leaflet-tooltip{background:#101a2e;color:#fff;border:0;font-size:12px}
+#friends{position:fixed;inset:0;z-index:1900;background:#101a2e;padding:24px;overflow:auto;display:flex;flex-direction:column;gap:12px}
+#friends[hidden]{display:none}
+#mycode{font-size:24px;letter-spacing:3px}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.row span{flex:1}
+.me img{width:100%;height:100%;border-radius:50%;object-fit:cover}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="score"></div>
+<div id="bottom"><div id="status">Чекаю на GPS…</div><button id="fbtn" aria-label="Друзі">👥</button><button id="layer" aria-label="Змінити вигляд карти">🗺️</button><button id="center">До мене</button></div>
+
+<div id="friends" hidden>
+  <button id="close">✕ Закрити</button>
+  <label for="photo">Фото профілю (його бачать друзі)</label>
+  <input id="photo" type="file" accept="image/*">
+  <button id="nophoto">Прибрати фото</button>
+  <p>Твій код: <b id="mycode"></b></p>
+  <button id="copy">Скопіювати код</button>
+  <input id="fcode" maxlength="8" placeholder="Код друга">
+  <button id="add">Додати</button>
+  <p id="fmsg" role="status"></p>
+  <h3>Запити</h3><div id="reqs"></div>
+  <h3>Друзі</h3><div id="flist"></div>
+</div>
+<div id="login">
+  <h1>Захоплення районів</h1>
+  <p>Ходи вулицями та фарбуй шестикутники у свій колір.</p>
+  <input id="nick" list="names" maxlength="12" placeholder="Нікнейм">
+  <datalist id="names"><option>Я</option><option>Владік</option><option>Давід</option><option>Соня</option></datalist>
+  <div id="colors"></div>
+  <button id="start">Почати гру</button>
+  <p id="err" role="alert"></p>
+</div>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth,signInAnonymously} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {getDatabase,ref,get,set,update,onValue,onDisconnect,serverTimestamp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+// ===== ВСТАВ СЮДИ СВОЇ КЛЮЧІ З КОНСОЛІ FIREBASE =====
+const firebaseConfig = {
+  apiKey: "AIzaSyC-lSLo4-lwMORr4cqsOOECxMLGV27__jQ",
+  authDomain: "gggame-54985.firebaseapp.com",
+  databaseURL: "https://gggame-54985-default-rtdb.firebaseio.com",
+  projectId: "gggame-54985",
+  appId: "1:283083192578:web:df0a68248b22b95e052a1b"
+};
+// ======================================================
+
+const RES = 11;            // гексагон приблизно 50 м
+const MAX_ACCURACY = 30;   // метри
+const COLORS = {Синій:"#22b8ff",Червоний:"#ff3b5c",Зелений:"#39ff88",Фіолетовий:"#c05cff"};
+const $ = id => document.getElementById(id);
+
+const map = L.map("map",{zoomControl:false}).setView([50.45,30.52],16);
+const layers = [
+  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    {maxZoom:20,maxNativeZoom:18,attribution:"Tiles © Esri"}),
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+    {maxZoom:20,attribution:"© OpenStreetMap © CARTO"}),
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+    {maxZoom:20,attribution:"© OpenStreetMap © CARTO"})
+];
+let layer = 0;
+layers[layer].addTo(map);
+
+let saved = {};
+try{ saved = JSON.parse(localStorage.getItem("hexPlayer")) || {}; }catch{}
+let color = Object.values(COLORS).includes(saved.color) ? saved.color : COLORS.Синій;
+$("nick").value = saved.nick || "";
+
+for(const [name,c] of Object.entries(COLORS)){
+  const b = document.createElement("button");
+  b.style.background = c;
+  b.setAttribute("aria-label",name);
+  b.className = c===color ? "on" : "";
+  b.onclick = () => {
+    color = c;
+    [...$("colors").children].forEach(x => x.classList.toggle("on",x===b));
+  };
+  $("colors").append(b);
+}
+
+let db, uid, nick, myPos, lastPos, follow = true, offset = 0, code;
+let cells = {}, players = {}, friendIds = [];
+const hexes = {}, markers = {}, subs = {};
+
+$("start").onclick = async () => {
+  nick = $("nick").value.trim();
+  if(!nick) return $("err").textContent = "Введи нікнейм.";
+  $("start").disabled = true;
+  keepAwake();
+  try{
+    const app = initializeApp(firebaseConfig);
+    uid = (await signInAnonymously(getAuth(app))).user.uid;
+    db = getDatabase(app);
+    code = (await get(ref(db,`users/${uid}/code`))).val();
+    if(!code){
+      const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      code = [...crypto.getRandomValues(new Uint8Array(8))].map(n => abc[n%32]).join("");
+      await set(ref(db,"codes/"+code),uid);
+    }
+    await update(ref(db,"users/"+uid),{nick,color,code});
+  }catch(e){
+    $("start").disabled = false;
+    return $("err").textContent = "Не вдалося увійти: " + e.message;
+  }
+  try{ localStorage.setItem("hexPlayer",JSON.stringify({nick,color})); }catch{}
+  $("mycode").textContent = code;
+  $("login").style.display = "none";
+  play();
+};
+
+const fail = e => $("status").textContent = "Помилка бази: " + e.message;
+const say = t => $("fmsg").textContent = t;
+
+function watchUser(id){
+  if(subs[id]) return;
+  subs[id] = onValue(ref(db,"users/"+id), s => {
+    players[id] = s.val() || {};
+    render();
+    drawFriends();
+  }, () => {
+    delete subs[id];
+    setTimeout(() => { if(id===uid || friendIds.includes(id)) watchUser(id); },3000);
+  });
+}
+
+function play(){
+  const me = ref(db,"users/"+uid);
+  onValue(ref(db,".info/serverTimeOffset"), s => offset = s.val() || 0);
+  onValue(ref(db,".info/connected"), s => {
+    if(!s.val()) return;
+    onDisconnect(me).update({online:false,seen:serverTimestamp()});
+    update(me,{online:true,seen:serverTimestamp()}).catch(fail);
+  });
+  watchUser(uid);
+  onValue(ref(db,"friends/"+uid), s => {
+    friendIds = Object.keys(s.val() || {});
+    for(const id in players) if(id!==uid && !friendIds.includes(id)){
+      subs[id]?.(); delete subs[id]; delete players[id];
+      markers[id]?.remove(); delete markers[id];
+    }
+    friendIds.forEach(watchUser);
+    render(); drawFriends();
+  }, fail);
+  onValue(ref(db,"requests/"+uid), s => drawRequests(s.val() || {}), fail);
+  setInterval(() => {
+    if(!document.hidden) update(me,{online:true,seen:serverTimestamp()}).catch(fail);
+    drawPlayers();
+  },20000);
+  watch();
+}
+
+function row(box,text,...buttons){
+  const d = document.createElement("div"), t = document.createElement("span");
+  d.className = "row"; t.textContent = text; d.append(t);
+  for(const [label,fn] of buttons){
+    const b = document.createElement("button");
+    b.textContent = label; b.onclick = fn; d.append(b);
+  }
+  box.append(d);
+}
+
+function drawRequests(list){
+  const ids = Object.keys(list);
+  $("fbtn").textContent = ids.length ? `👥 ${ids.length}` : "👥";
+  $("reqs").replaceChildren();
+  for(const id of ids) row($("reqs"), String(list[id]),
+    ["Прийняти", () => update(ref(db),{[`friends/${uid}/${id}`]:true,[`friends/${id}/${uid}`]:true,[`requests/${uid}/${id}`]:null}).catch(e => say(e.message))],
+    ["✕", () => set(ref(db,`requests/${uid}/${id}`),null)]);
+}
+
+function drawFriends(){
+  $("flist").replaceChildren();
+  for(const id of friendIds){
+    const name = players[id]?.nick || "…";
+    row($("flist"), name, ["Видалити", () => {
+      if(confirm(`Видалити з друзів: ${name}?`))
+        update(ref(db),{[`friends/${uid}/${id}`]:null,[`friends/${id}/${uid}`]:null}).catch(e => say(e.message));
+    }]);
+  }
+}
+
+$("photo").onchange = async () => {
+  const file = $("photo").files[0];
+  if(!file) return;
+  try{
+    const bmp = await createImageBitmap(file);
+    const c = document.createElement("canvas");
+    c.width = c.height = 96;
+    const m = Math.min(bmp.width,bmp.height);
+    c.getContext("2d").drawImage(bmp,(bmp.width-m)/2,(bmp.height-m)/2,m,m,0,0,96,96);
+    await update(ref(db,"users/"+uid),{avatar:c.toDataURL("image/jpeg",.8)});
+    say("Фото збережено");
+  }catch(e){ say("Не вдалося додати фото, спробуй інше."); }
+};
+$("nophoto").onclick = () => update(ref(db,"users/"+uid),{avatar:null}).then(() => say("Фото прибрано"), e => say(e.message));
+$("fbtn").onclick = () => $("friends").hidden = false;
+$("close").onclick = () => $("friends").hidden = true;
+$("copy").onclick = () => navigator.clipboard.writeText(code).then(() => say("Скопійовано"), () => say("Перепиши код вручну"));
+$("add").onclick = async () => {
+  const c = $("fcode").value.trim().toUpperCase();
+  if(!/^[A-Z0-9]{8}$/.test(c)) return say("Код складається з 8 символів.");
+  try{
+    const id = (await get(ref(db,"codes/"+c))).val();
+    if(!id) return say("Такого коду немає.");
+    if(id===uid) return say("Це твій власний код 🙂");
+    if(friendIds.includes(id)) return say("Ви вже друзі.");
+    await set(ref(db,`requests/${id}/${uid}`),nick);
+    say("Запит надіслано. Чекай, поки друг прийме.");
+  }catch(e){ say(e.message); }
+};
+
+function watch(){
+  if(!navigator.geolocation) return $("status").textContent = "Цей браузер не підтримує GPS.";
+  navigator.geolocation.watchPosition(({coords}) => {
+    const acc = Math.round(coords.accuracy);
+    lastPos = [coords.latitude,coords.longitude];
+    if(acc>MAX_ACCURACY){
+      myPos = null;
+      drawPlayers();
+      return $("status").textContent = `Слабкий GPS (±${acc} м). Вийди на відкрите місце.`;
+    }
+    const first = !myPos;
+    myPos = lastPos;
+    drawPlayers();
+    $("status").textContent = `GPS ±${acc} м`;
+    if(follow) map.setView(myPos,first ? 17 : map.getZoom());
+    update(ref(db,"users/"+uid),{lat:myPos[0],lng:myPos[1],online:true,seen:serverTimestamp()}).catch(fail);
+    claim();
+  }, e => {
+    $("status").textContent = e.code===1 ? "Дозволь доступ до геолокації в налаштуваннях браузера." : "GPS недоступний, пробую ще.";
+  },{enableHighAccuracy:true,maximumAge:2000,timeout:20000});
+}
+
+function claim(){
+  if(!myPos || document.hidden) return;
+  const id = h3.latLngToCell(myPos[0],myPos[1],RES);
+  if(cells[id]?.o===uid) return;
+  set(ref(db,`users/${uid}/cells/${id}`),serverTimestamp()).catch(fail);
+}
+
+const colorOf = id => Object.values(COLORS).includes(players[id]?.color) ? players[id].color : "#888888";
+
+function render(){
+  cells = {};
+  for(const [o,p] of Object.entries(players))
+    for(const [id,t] of Object.entries(p.cells || {}))
+      if(!cells[id] || t>cells[id].t) cells[id] = {o,t};
+  drawCells(); drawPlayers(); drawScore(); claim();
+}
+
+function drawCells(){
+  for(const [id,{o}] of Object.entries(cells)){
+    const c = colorOf(o);
+    if(!hexes[id]) hexes[id] = L.polygon(h3.cellToBoundary(id),{weight:1,fillOpacity:.4,interactive:false}).addTo(map);
+    hexes[id].setStyle({color:c,fillColor:c});
+  }
+  for(const id in hexes) if(!cells[id]){ hexes[id].remove(); delete hexes[id]; }
+}
+
+function ago(t){
+  const s = Math.max(0,(Date.now()+offset-t)/1000);
+  return s<60 ? "щойно" : s<3600 ? `${Math.floor(s/60)} хв тому` : s<86400 ? `${Math.floor(s/3600)} год тому` : `${Math.floor(s/86400)} дн тому`;
+}
+
+function drawPlayers(){
+  for(const [id,p] of Object.entries(players)){
+    const mine = id===uid && lastPos;
+    const pos = mine ? lastPos : p.lat ? [p.lat,p.lng] : null;
+    if(!pos) continue;
+    const name = String(p.nick || "?");
+    const online = mine || p.online && Date.now()+offset-p.seen<60000;
+    const dot = document.createElement("div");
+    dot.className = "me";
+    dot.style.background = colorOf(id);
+    dot.style.opacity = online ? 1 : .45;
+    if(String(p.avatar || "").startsWith("data:image/")){
+      const img = document.createElement("img");
+      img.src = p.avatar; img.alt = "";
+      dot.style.width = dot.style.height = "44px";
+      dot.style.borderColor = colorOf(id);
+      dot.append(img);
+    } else dot.textContent = name[0];
+    const size = dot.style.width ? 44 : 30;
+    const icon = L.divIcon({html:dot,className:"",iconSize:[size,size]});
+    const label = document.createElement("span");
+    label.textContent = `${name}: ${online ? "онлайн" : ago(p.seen)}`;
+    if(!markers[id]) markers[id] = L.marker(pos).addTo(map).bindTooltip(label,{permanent:true,direction:"bottom",offset:[0,16]});
+    markers[id].setLatLng(pos).setIcon(icon).setTooltipContent(label);
+  }
+}
+
+function drawScore(){
+  const count = {};
+  Object.keys(players).forEach(id => count[id] = 0);
+  Object.values(cells).forEach(({o}) => count[o]++);
+  $("score").replaceChildren(...Object.entries(count).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([id,k]) => {
+    const d = document.createElement("div"), b = document.createElement("b");
+    d.className = "p";
+    d.style.borderColor = colorOf(id);
+    b.textContent = k;
+    d.append(b,String(players[id].nick || "?"));
+    return d;
+  }));
+}
+
+async function keepAwake(){
+  try{ await navigator.wakeLock?.request("screen"); }catch{}
+}
+document.addEventListener("visibilitychange",() => { if(!document.hidden && db) keepAwake(); });
+map.on("dragstart",() => follow = false);
+$("layer").onclick = () => {
+  layers[layer].remove();
+  layer = (layer+1) % layers.length;
+  layers[layer].addTo(map);
+};
+$("center").onclick = () => {
+  follow = true;
+  const p = players[uid];
+  const pos = lastPos || (p?.lat ? [p.lat,p.lng] : null);
+  if(pos) map.setView(pos,17);
+  else $("status").textContent = "Ще шукаю тебе по GPS…";
+};
+</script>
+</body>
+</html>
